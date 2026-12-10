@@ -27,6 +27,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- **EKS/GKE/exec-plugin re-login**: contexts whose user authenticates through an exec plugin no longer get a token/userpass prompt on 401. k8pk refreshes the session behind the plugin (`aws sso login --profile …` for SSO profiles, `gcloud auth login`, or runs the plugin interactively for kubelogin and similar tools), then re-checks the session. If AWS credentials are valid but EKS still returns 401, it prints the caller ARN and the `aws eks list-access-entries` command to check the cluster mapping. GKE re-login no longer rewrites a kubeconfig without CA data.
+- **Cross-file name collisions**: when two kubeconfig files define a cluster or user with the same name but different content (RKE2/k3s/kind all use `default`), the later entry is renamed `name@<file-stem>` and that file's contexts are updated to match. Previously contexts could silently bind to another file's server and credentials.
+- **Session check for RBAC-scoped users**: `kubectl auth can-i` answering `no` now counts as a live session instead of forcing re-login.
+- **Relative paths in isolated kubeconfigs**: relative `certificate-authority`, `client-certificate`, `client-key`, `tokenFile` and `exec.command` paths are made absolute relative to the source file.
+- **Broken kubeconfig in a glob**: an unparsable or empty file is skipped with a warning instead of failing every command.
+- Auth-error detection recognizes "provide credentials" and "must be logged in"; session-check failures include kubectl's error text.
+
 - **Windows release build**: man-page generation now runs on a large-stack thread, fixing a `STATUS_STACK_OVERFLOW` in `build.rs` (`clap_mangen`) on the `x86_64-pc-windows-msvc` release job caused by the deeper subcommand/help tree.
 
 ### Documentation

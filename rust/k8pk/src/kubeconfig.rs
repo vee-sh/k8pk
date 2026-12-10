@@ -235,27 +235,86 @@ pub fn load_merged(paths: &[PathBuf]) -> Result<KubeConfig> {
             continue;
         }
         let s = fs::read_to_string(p)?;
-        let cfg: KubeConfig = serde_yaml_ng::from_str(&s)?;
+        if s.trim().is_empty() {
+            continue;
+        }
+        // One broken file in a glob must not take down every context.
+        let mut cfg: KubeConfig = match serde_yaml_ng::from_str(&s) {
+            Ok(c) => c,
+            Err(e) if paths.len() > 1 => {
+                eprintln!(
+                    "k8pk: skipping unparsable kubeconfig {}: {}",
+                    p.display(),
+                    e
+                );
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        // Relative cert/key/token paths are relative to the source file; isolated
+        // copies live in ~/.local/share/k8pk, so pin them to absolute paths.
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir()?.join(p)
+        };
+        if let Some(dir) = abs.parent() {
+            absolutize_file_refs(&mut cfg, dir);
+        }
+        let tag = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "kubeconfig".into());
 
         // current-context: first wins if set
         if merged.current_context.is_none() && cfg.current_context.is_some() {
             merged.current_context = cfg.current_context.clone();
         }
 
-        // Deduplicate by name (first occurrence wins)
-        for cluster in cfg.clusters {
-            if seen_clusters.insert(cluster.name.clone()) {
-                merged.clusters.push(cluster);
+        // Cluster/user names collide across files all the time (RKE2/k3s/kind all
+        // use "default"). kubectl's first-wins merge would silently bind this file's
+        // contexts to ANOTHER file's cluster and credentials. Rename the colliding
+        // entries instead and point this file's contexts at the renamed ones.
+        let mut cluster_renames: HashMap<String, String> = HashMap::new();
+        let mut user_renames: HashMap<String, String> = HashMap::new();
+        for mut cluster in cfg.clusters {
+            if seen_clusters.contains(&cluster.name) {
+                if merged
+                    .clusters
+                    .iter()
+                    .any(|c| c.name == cluster.name && c.rest == cluster.rest)
+                {
+                    continue; // identical duplicate
+                }
+                let new = unique_name(&cluster.name, &tag, &seen_clusters);
+                cluster_renames.insert(cluster.name.clone(), new.clone());
+                cluster.name = new;
             }
+            seen_clusters.insert(cluster.name.clone());
+            merged.clusters.push(cluster);
         }
-        for context in cfg.contexts {
+        for mut user in cfg.users {
+            if seen_users.contains(&user.name) {
+                if merged
+                    .users
+                    .iter()
+                    .any(|u| u.name == user.name && u.rest == user.rest)
+                {
+                    continue; // identical duplicate
+                }
+                let new = unique_name(&user.name, &tag, &seen_users);
+                user_renames.insert(user.name.clone(), new.clone());
+                user.name = new;
+            }
+            seen_users.insert(user.name.clone());
+            merged.users.push(user);
+        }
+        for mut context in cfg.contexts {
+            rename_context_ref(&mut context.rest, "cluster", &cluster_renames);
+            rename_context_ref(&mut context.rest, "user", &user_renames);
             if seen_contexts.insert(context.name.clone()) {
                 merged.contexts.push(context);
-            }
-        }
-        for user in cfg.users {
-            if seen_users.insert(user.name.clone()) {
-                merged.users.push(user);
             }
         }
 
@@ -275,6 +334,69 @@ pub fn load_merged(paths: &[PathBuf]) -> Result<KubeConfig> {
     }
 
     Ok(merged)
+}
+
+fn unique_name(base: &str, tag: &str, seen: &HashSet<String>) -> String {
+    let mut n = format!("{}@{}", base, tag);
+    let mut i = 2;
+    while seen.contains(&n) {
+        n = format!("{}@{}-{}", base, tag, i);
+        i += 1;
+    }
+    n
+}
+
+fn rename_context_ref(rest: &mut Yaml, field: &str, renames: &HashMap<String, String>) {
+    if renames.is_empty() {
+        return;
+    }
+    if let Yaml::Mapping(m) = rest {
+        if let Some(Yaml::Mapping(inner)) = m.get_mut(Yaml::from("context")) {
+            if let Some(Yaml::String(s)) = inner.get_mut(Yaml::from(field)) {
+                if let Some(new) = renames.get(s.as_str()) {
+                    *s = new.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Make file references absolute against `base` (the source kubeconfig's directory),
+/// matching how kubectl resolves them.
+fn absolutize_file_refs(cfg: &mut KubeConfig, base: &Path) {
+    fn fix(map: &mut serde_yaml_ng::Mapping, key: &str, base: &Path, only_if_has_sep: bool) {
+        let Some(Yaml::String(s)) = map.get_mut(Yaml::from(key)) else {
+            return;
+        };
+        if s.is_empty() || s.starts_with('~') || Path::new(s.as_str()).is_absolute() {
+            return;
+        }
+        // exec.command without a separator is looked up on PATH, not relative to the file
+        if only_if_has_sep && !s.contains('/') {
+            return;
+        }
+        let joined = base.join(s.as_str()).to_string_lossy().into_owned();
+        *s = joined;
+    }
+    for c in &mut cfg.clusters {
+        if let Yaml::Mapping(ref mut m) = c.rest {
+            if let Some(Yaml::Mapping(inner)) = m.get_mut(Yaml::from("cluster")) {
+                fix(inner, "certificate-authority", base, false);
+            }
+        }
+    }
+    for u in &mut cfg.users {
+        if let Yaml::Mapping(ref mut m) = u.rest {
+            if let Some(Yaml::Mapping(inner)) = m.get_mut(Yaml::from("user")) {
+                for k in ["client-certificate", "client-key", "tokenFile"] {
+                    fix(inner, k, base, false);
+                }
+                if let Some(Yaml::Mapping(exec)) = inner.get_mut(Yaml::from("exec")) {
+                    fix(exec, "command", base, true);
+                }
+            }
+        }
+    }
 }
 
 /// List contexts with their source file paths
@@ -1360,6 +1482,43 @@ current-context: dev
         assert_eq!(parsed.current_context, cfg.current_context);
         assert_eq!(parsed.clusters.len(), cfg.clusters.len());
         assert_eq!(parsed.users.len(), cfg.users.len());
+    }
+
+    #[test]
+    fn test_load_merged_renames_colliding_cluster_and_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("rke2-a.yaml");
+        let b = dir.path().join("rke2-b.yaml");
+        let mk = |ctx: &str, server: &str, tok: &str| {
+            format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: default\n  cluster: {{server: '{server}'}}\ncontexts:\n- name: {ctx}\n  context: {{cluster: default, user: default}}\nusers:\n- name: default\n  user: {{token: {tok}}}\n"
+            )
+        };
+        fs::write(&a, mk("rke2-a", "https://a:6443", "ta")).unwrap();
+        fs::write(&b, mk("rke2-b", "https://b:6443", "tb")).unwrap();
+        let merged = load_merged(&[a, b]).unwrap();
+        let pruned = prune_to_context(&merged, "rke2-b").unwrap();
+        assert_eq!(
+            extract_server_url_from_cluster(&pruned.clusters[0].rest).as_deref(),
+            Some("https://b:6443")
+        );
+        assert_eq!(pruned.users[0].name, "default@rke2-b");
+    }
+
+    #[test]
+    fn test_load_merged_absolutizes_relative_cert_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("kind.yaml");
+        fs::write(
+            &f,
+            "clusters:\n- name: c\n  cluster: {server: 'https://x', certificate-authority: ca.crt}\ncontexts:\n- name: k\n  context: {cluster: c, user: u}\nusers:\n- name: u\n  user: {client-certificate: certs/u.crt, client-key: /abs/u.key}\n",
+        )
+        .unwrap();
+        let merged = load_merged(&[f]).unwrap();
+        let y = serde_yaml_ng::to_string(&merged).unwrap();
+        assert!(y.contains(&dir.path().join("ca.crt").to_string_lossy().to_string()));
+        assert!(y.contains(&dir.path().join("certs/u.crt").to_string_lossy().to_string()));
+        assert!(y.contains("/abs/u.key"));
     }
 
     #[test]

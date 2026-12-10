@@ -1,5 +1,6 @@
 //! Login commands for different cluster types
 
+mod exec_refresh;
 mod gke;
 mod k8s;
 mod ocp;
@@ -1053,7 +1054,11 @@ fn check_server_reachable(server: &str, timeout_secs: u64) -> Result<()> {
 
 fn is_auth_error(e: &K8pkError) -> bool {
     let s = e.to_string();
-    s.contains("401") || s.contains("Unauthorized") || s.contains("oc login failed")
+    s.contains("401")
+        || s.contains("Unauthorized")
+        || s.contains("oc login failed")
+        || s.contains("provide credentials")
+        || s.contains("must be logged in")
 }
 
 fn prompt_userpass(user_prompt: &str) -> Result<(String, String)> {
@@ -1169,6 +1174,24 @@ pub fn try_relogin(
     use crate::commands::context;
 
     let merged = kubeconfig::load_merged(paths)?;
+
+    // Exec-plugin users (EKS, GKE, kubelogin...): the kubeconfig is fine, the cloud
+    // session behind the plugin expired. Refresh that instead of asking for a token.
+    if let Some(spec) = exec_refresh::exec_spec_for_context(&merged, context) {
+        exec_refresh::refresh(&spec, context)?;
+        let kc = context::ensure_isolated_kubeconfig(context, _namespace, paths)?;
+        return match test_k8s_auth(&kc, context, SESSION_CHECK_TIMEOUT_SECS + 5) {
+            Ok(()) => {
+                eprintln!("Credentials refreshed for '{}'.", context);
+                Ok(Some(kc))
+            }
+            Err(e) if is_auth_error(&e) => Err(K8pkError::LoginFailed(
+                exec_refresh::still_unauthorized_hint(&spec, context),
+            )),
+            Err(e) => Err(e),
+        };
+    }
+
     let server = kubeconfig::get_server_for_context(&merged, context)
         .ok_or_else(|| K8pkError::LoginFailed("cannot determine server URL for re-login".into()))?;
     let relogin_insecure = kubeconfig::get_cluster_insecure_for_context(&merged, context);
@@ -1873,7 +1896,7 @@ pub(crate) fn test_k8s_auth(
             "namespaces",
         ])
         .stderr(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .spawn()?;
 
     let start = Instant::now();
@@ -1892,13 +1915,38 @@ pub(crate) fn test_k8s_auth(
                         String::new()
                     };
 
+                    let stdout_output = if let Some(mut out) = child.stdout.take() {
+                        let mut buf = String::new();
+                        use std::io::Read;
+                        let _ = out.read_to_string(&mut buf);
+                        buf
+                    } else {
+                        String::new()
+                    };
+                    // `auth can-i` exits 1 with "no" when the user IS authenticated but
+                    // lacks cluster-wide namespace list (most RBAC-scoped users).
+                    // That's a live session, not an expired one.
+                    if stdout_output.trim_start().starts_with("no") {
+                        return Ok(());
+                    }
+
                     if is_tls_error(&stderr_output) {
                         return Err(K8pkError::TlsCertificateError {
                             context: context_name.to_string(),
                             hint: "Retry with: k8pk ctx <context> --insecure\n  Or add to config: insecure_contexts: [\"<pattern>\"]".to_string(),
                         });
                     }
-                    return Err(K8pkError::CommandFailed("credential test failed".into()));
+                    let detail = stderr_output
+                        .trim()
+                        .lines()
+                        .last()
+                        .unwrap_or("")
+                        .to_string();
+                    return Err(K8pkError::CommandFailed(if detail.is_empty() {
+                        "credential test failed".into()
+                    } else {
+                        format!("credential test failed: {}", detail)
+                    }));
                 }
                 return Ok(());
             }
